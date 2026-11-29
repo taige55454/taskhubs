@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -142,9 +143,13 @@ func (s *Server) Routes() http.Handler {
 
 	mux.HandleFunc("POST /api/adhoc", s.withAuth(s.handleCreateAdhoc, true))
 	mux.HandleFunc("POST /api/admin/generate", s.withAuth(s.handleManualGenerate, true))
+
 	mux.HandleFunc("GET /api/admin/schedule", s.withAuth(s.handleGetSchedule, true))
 	mux.HandleFunc("POST /api/admin/schedule", s.withAuth(s.handleSaveSchedule, true))
+	mux.HandleFunc("POST /api/admin/schedule/draft", s.withAuth(s.handleGenerateScheduleDraft, true))
+	mux.HandleFunc("GET /api/admin/schedule/template", s.withAuth(s.handleDownloadScheduleTemplate, true))
 	mux.HandleFunc("POST /api/admin/schedule/import", s.withAuth(s.handleImportSchedule, true))
+
 	mux.HandleFunc("GET /api/admin/history-book", s.withAuth(s.handleHistoryBook, true))
 	mux.HandleFunc("POST /api/admin/people", s.withAuth(s.handleSavePerson, true))
 	mux.HandleFunc("POST /api/admin/people/clear-password", s.withAuth(s.handleAdminClearPersonPwd, true))
@@ -583,14 +588,92 @@ func (s *Server) handleSaveSchedule(w http.ResponseWriter, r *http.Request, sess
 	writeJSON(w, http.StatusOK, map[string]any{"saved": saved})
 }
 
-func (s *Server) handleImportSchedule(w http.ResponseWriter, r *http.Request, sess *SessionInfo) {
+func (s *Server) handleGenerateScheduleDraft(w http.ResponseWriter, r *http.Request, sess *SessionInfo) {
 	var req struct {
-		Text string `json:"text"`
+		Start         string          `json:"start"`
+		Days          int             `json:"days"`
+		KeepToday     bool            `json:"keep_today"`
+		LockedEntries []ScheduleEntry `json:"locked_entries"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "参数错误"})
 		return
 	}
+	if req.Start == "" {
+		req.Start = s.store.TodayStr()
+	}
+	if req.Days <= 0 {
+		req.Days = 7
+	}
+	draft, err := s.store.GenerateFairRotaDraftWithLocks(r.Context(), req.Start, req.Days, req.KeepToday, req.LockedEntries)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"draft": draft})
+}
+
+func (s *Server) handleDownloadScheduleTemplate(w http.ResponseWriter, r *http.Request, sess *SessionInfo) {
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	start := q.Get("start")
+	if start == "" {
+		start = s.store.TodayStr()
+	}
+	days, _ := strconv.Atoi(q.Get("days"))
+	if days <= 0 {
+		days = 7
+	}
+
+	if format == "csv" {
+		data, err := s.store.BuildScheduleTemplateCSV(r.Context(), start, days)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="schedule_template_%s.csv"`, start))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+
+	data, err := s.store.BuildScheduleTemplateXLSX(r.Context(), start, days)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="schedule_template_%s.xlsx"`, start))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleImportSchedule(w http.ResponseWriter, r *http.Request, sess *SessionInfo) {
+	var req struct {
+		Text       string `json:"text"`
+		XLSXBase64 string `json:"xlsx_base64"`
+		DryRun     bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "参数错误"})
+		return
+	}
+	if strings.TrimSpace(req.XLSXBase64) != "" {
+		raw, err := base64.StdEncoding.DecodeString(req.XLSXBase64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Excel 文件数据解码失败"})
+			return
+		}
+		cnt, preview, err := s.store.ImportScheduleXLSX(r.Context(), raw, req.DryRun)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "preview": preview})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"saved": cnt, "preview": preview})
+		return
+	}
+
 	saved, err := s.store.ImportScheduleText(r.Context(), req.Text)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
