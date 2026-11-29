@@ -658,7 +658,6 @@ func (s *Store) ResetAdminPasswords(ctx context.Context) error {
 	})
 }
 
-// AdminClearMemberPassword 后台管理员一键帮忘记密码的普通伙伴清除密码（恢复免密进入）
 func (s *Store) AdminClearMemberPassword(ctx context.Context, targetPersonID int64) error {
 	if targetPersonID <= 0 {
 		return ErrBadInput
@@ -679,7 +678,6 @@ func (s *Store) AdminClearMemberPassword(ctx context.Context, targetPersonID int
 		if _, err := conn.ExecContext(ctx, "UPDATE person SET password_hash = '' WHERE id = ?", targetPersonID); err != nil {
 			return err
 		}
-		// 同步清理该成员旧会话，方便其重新干净免密登录
 		_, _ = conn.ExecContext(ctx, "DELETE FROM session WHERE person_id = ?", targetPersonID)
 		s.logger.Info("管理员清除了伙伴的登录密码", "person_id", targetPersonID, "nickname", nickname)
 		return nil
@@ -1424,7 +1422,6 @@ func resolveScheduledPersonTx(ctx context.Context, conn *sql.Conn, postID int64,
 	return assigneeID
 }
 
-// resolveFallbackAdminTx 当既无指定复核人、且次日该岗位未排班时，自动兜底给启用中的主机管理员，防重要复核悬空无人管
 func resolveFallbackAdminTx(ctx context.Context, conn *sql.Conn) sql.NullInt64 {
 	var adminID sql.NullInt64
 	_ = conn.QueryRowContext(ctx,
@@ -1432,15 +1429,10 @@ func resolveFallbackAdminTx(ctx context.Context, conn *sql.Conn) sql.NullInt64 {
 	return adminID
 }
 
-// resolveReviewAssigneeTx 确定复核任务的执行人：
-// 优先级 1：显式指定的在职复核伙伴 (reviewerID) -> original_assignee_id 设为 NULL 防止后续排班修改误覆盖；
-// 优先级 2：对应岗位在复核日的当值接班伙伴 -> original_assignee_id 设为排班人，支持跟随排班微调联动；
-// 优先级 3：兜底指派给主机管理员 -> 确保直派任务或漏排班岗位的复核永远有人接手。
 func resolveReviewAssigneeTx(ctx context.Context, conn *sql.Conn, postID, explicitReviewerID sql.NullInt64, reviewBizDate string) (origPtr any, currPtr any) {
 	if explicitReviewerID.Valid && explicitReviewerID.Int64 > 0 {
 		var active int
 		if err := conn.QueryRowContext(ctx, "SELECT is_active FROM person WHERE id = ?", explicitReviewerID.Int64).Scan(&active); err == nil && active == 1 {
-			// original_assignee_id 留 NULL，保护管理员手动指定的专属复核人不被岗位排班表覆盖
 			return nil, explicitReviewerID.Int64
 		}
 	}
@@ -1512,17 +1504,14 @@ func insertReviewTaskForParentTx(ctx context.Context, conn *sql.Conn, parentID i
 	return res.RowsAffected()
 }
 
-// GeneratePeriodicTasks 生成今日周期任务 + 跨休假日智能衔接上一实际营业日的待复核任务
 func (s *Store) GeneratePeriodicTasks(ctx context.Context, now time.Time) (int, error) {
 	now = now.In(s.loc)
 	todayStr := now.Format("2006-01-02")
-	// 最多回溯最近 14 天内的最后一个实际出勤营业日（完美覆盖周末双休、国庆/春节等小长假停机）
 	lookbackFloor := now.AddDate(0, 0, -14).Format("2006-01-02")
 	nowISO := now.Format(time.RFC3339)
 
 	var generated int
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		// 1. 先定位今天之前（14天窗口内）最近一个真正产生过业务任务的营业日（如周五放假，周一开机时定位到周五）
 		var prevActiveBizDate string
 		_ = conn.QueryRowContext(ctx, `
 			SELECT COALESCE(MAX(business_date), '')
@@ -1530,7 +1519,6 @@ func (s *Store) GeneratePeriodicTasks(ctx context.Context, now time.Time) (int, 
 			WHERE business_date < ? AND business_date >= ? AND status != 'cancelled'`,
 			todayStr, lookbackFloor).Scan(&prevActiveBizDate)
 
-		// 2. 生成今日周期模板任务（仅生成今天，绝不向过去的放假停机日补灌死账）
 		rows, err := conn.QueryContext(ctx, `
 			SELECT t.id, t.post_id, t.title, t.description, t.cycle_type, t.weekdays, t.month_days, t.need_review
 			FROM task_template t
@@ -1566,7 +1554,6 @@ func (s *Store) GeneratePeriodicTasks(ctx context.Context, now time.Time) (int, 
 			generated += int(n)
 		}
 
-		// 3. 将最近一个实际营业日（昨日或节前最后一天）尚未生成复核单的重要任务，流转到今日接班人或指定复核人名下
 		if prevActiveBizDate != "" {
 			rRows, err := conn.QueryContext(ctx, `
 				SELECT p.id, p.post_id, p.reviewer_id, p.title, p.description
@@ -1614,7 +1601,7 @@ func (s *Store) GeneratePeriodicTasks(ctx context.Context, now time.Time) (int, 
 	return generated, err
 }
 
-// ==================== 预排班表与公平轮询 ====================
+// ==================== 预排班表与公平轮询（21天滑窗 + 临时调岗感知 + 匈牙利匹配） ====================
 
 func (s *Store) GetScheduleRange(ctx context.Context, startDate string, days int) ([]string, []ScheduleEntry, error) {
 	if days < 1 {
@@ -1659,10 +1646,6 @@ func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, day
 	return s.GenerateFairRotaDraftWithLocks(ctx, startDate, days, true, nil)
 }
 
-// GenerateFairRotaDraftWithLocks 生成公平轮询排班草稿：
-// 1. 动态滑窗统计每日前推 21 天 [T_d-21d, T_d) 内每人每岗真实当值次数（融合排班记录、临时调岗与整岗任务交接）；
-// 2. 锁定历史日期、可选保留今日排班 (keepToday) 及前端实时手改锁定项 (lockedEntries)，其余预排日自动重平衡；
-// 3. 每日采用匈牙利算法求全局最小代价匹配：跳过休息伙伴 -> 优先每人每天 1 岗（多出岗位均匀分配并轮换兼岗负担） -> 强防连续同岗 -> 21天同岗最少优先。
 func (s *Store) GenerateFairRotaDraftWithLocks(ctx context.Context, startDate string, days int, keepToday bool, lockedEntries []ScheduleEntry) ([]ScheduleEntry, error) {
 	if days < 1 {
 		days = 1
@@ -1699,7 +1682,6 @@ func (s *Store) GenerateFairRotaDraftWithLocks(ctx context.Context, startDate st
 		baseCandidates = allPeople
 	}
 
-	// dayRecords[date][postID] = personID 记录滑窗期与排班期内的有效当值人
 	dayRecords := make(map[string]map[int64]int64)
 	lockedMap := make(map[string]map[int64]int64)
 	setRecord := func(d string, poID, peID int64) {
@@ -1820,156 +1802,134 @@ func (s *Store) GenerateFairRotaDraftWithLocks(ctx context.Context, startDate st
 		dStr := dayTime.Format("2006-01-02")
 
 		dayLoad := make(map[int64]int)
+		dayAssigned := make(map[int64]Person, len(posts))
 		var unassignedPosts []Post
 		for _, po := range posts {
 			if lockedPeID := lockedMap[dStr][po.ID]; lockedPeID > 0 {
 				pe := activePersonByID[lockedPeID]
 				dayLoad[lockedPeID]++
 				setRecord(dStr, po.ID, lockedPeID)
-				draft = append(draft, ScheduleEntry{
-					ScheduleDate: dStr,
-					PostID:       po.ID,
-					PostName:     po.Name,
-					PersonID:     lockedPeID,
-					PersonName:   pe.Nickname,
-				})
+				dayAssigned[po.ID] = pe
 			} else {
 				unassignedPosts = append(unassignedPosts, po)
 			}
 		}
-		if len(unassignedPosts) == 0 {
-			continue
-		}
 
-		var availableToday []Person
-		for _, p := range baseCandidates {
-			if !isPersonRestingOn(p, dayTime) {
-				availableToday = append(availableToday, p)
+		if len(unassignedPosts) > 0 {
+			var availableToday []Person
+			for _, p := range baseCandidates {
+				if !isPersonRestingOn(p, dayTime) {
+					availableToday = append(availableToday, p)
+				}
 			}
-		}
-		if len(availableToday) == 0 {
-			continue
-		}
+			if len(availableToday) > 0 {
+				postCnt21 := make(map[int64]map[int64]int, len(posts))
+				recentLag := make(map[int64]map[int64]int, len(posts))
+				for _, po := range posts {
+					postCnt21[po.ID] = make(map[int64]int)
+					recentLag[po.ID] = make(map[int64]int)
+				}
+				totalCnt21 := make(map[int64]int)
+				multiPostDays21 := make(map[int64]int)
 
-		// 统计 [dayTime - 21天, dayTime - 1天] 滑窗内的各项指标
-		postCnt21 := make(map[int64]map[int64]int, len(posts))
-		recentLag := make(map[int64]map[int64]int, len(posts)) // 距离最近一次值该岗的天数 1..21
-		for _, po := range posts {
-			postCnt21[po.ID] = make(map[int64]int)
-			recentLag[po.ID] = make(map[int64]int)
-		}
-		totalCnt21 := make(map[int64]int)
-		multiPostDays21 := make(map[int64]int) // 近21天承担“单日兼多岗”的天数
-
-		for back := 1; back <= 21; back++ {
-			bStr := dayTime.AddDate(0, 0, -back).Format("2006-01-02")
-			rec := dayRecords[bStr]
-			if len(rec) == 0 {
-				continue
-			}
-			perDayCnt := make(map[int64]int)
-			for poID, peID := range rec {
-				if postCnt21[poID] != nil {
-					postCnt21[poID][peID]++
-					if recentLag[poID][peID] == 0 {
-						recentLag[poID][peID] = back
+				for back := 1; back <= 21; back++ {
+					bStr := dayTime.AddDate(0, 0, -back).Format("2006-01-02")
+					rec := dayRecords[bStr]
+					if len(rec) == 0 {
+						continue
+					}
+					perDayCnt := make(map[int64]int)
+					for poID, peID := range rec {
+						if postCnt21[poID] != nil {
+							postCnt21[poID][peID]++
+							if recentLag[poID][peID] == 0 {
+								recentLag[poID][peID] = back
+							}
+						}
+						totalCnt21[peID]++
+						perDayCnt[peID]++
+					}
+					for peID, c := range perDayCnt {
+						if c >= 2 {
+							multiPostDays21[peID] += c - 1
+						}
 					}
 				}
-				totalCnt21[peID]++
-				perDayCnt[peID]++
-			}
-			for peID, c := range perDayCnt {
-				if c >= 2 {
-					multiPostDays21[peID] += c - 1
+
+				prev1Rec := dayRecords[dayTime.AddDate(0, 0, -1).Format("2006-01-02")]
+				prev2Rec := dayRecords[dayTime.AddDate(0, 0, -2).Format("2006-01-02")]
+
+				remCnt := len(unassignedPosts)
+				availCnt := len(availableToday)
+				baseCeil := (len(posts) + availCnt - 1) / availCnt
+				remCeil := (remCnt + availCnt - 1) / availCnt
+
+				type candidateSlot struct {
+					personIdx  int
+					person     Person
+					actualLoad int
+				}
+				var slots []candidateSlot
+				for idx, pe := range availableToday {
+					needSlots := baseCeil - dayLoad[pe.ID]
+					if needSlots < remCeil {
+						needSlots = remCeil
+					}
+					if needSlots > remCnt {
+						needSlots = remCnt
+					}
+					for sIdx := 0; sIdx < needSlots; sIdx++ {
+						slots = append(slots, candidateSlot{
+							personIdx:  idx,
+							person:     pe,
+							actualLoad: dayLoad[pe.ID] + sIdx,
+						})
+					}
+				}
+
+				cost := make([][]int64, remCnt)
+				for rIdx, po := range unassignedPosts {
+					cost[rIdx] = make([]int64, len(slots))
+					for cIdx, sl := range slots {
+						peID := sl.person.ID
+						var c int64
+
+						// 优先级 1：当日在岗人数与岗位数平衡（第1岗 0 代价，第2岗 +10^12，第3岗 +2*10^12）
+						c += int64(sl.actualLoad) * 1_000_000_000_000
+						if sl.actualLoad >= 1 {
+							c += int64(multiPostDays21[peID]) * 10_000_000_000
+						}
+						// 优先级 2：强防连续两天排同一岗位
+						if prev1Rec != nil && prev1Rec[po.ID] == peID {
+							c += 1_000_000_000
+						}
+						// 优先级 3：近 21 天内该岗位当值次数最少者优先
+						c += int64(postCnt21[po.ID][peID]) * 10_000_000
+						// 优先级 4：规避隔天同岗
+						if prev2Rec != nil && prev2Rec[po.ID] == peID {
+							c += 1_000_000
+						}
+						// 优先级 5：近 21 天总班次均衡 + 最久未值该岗优先 + 轮转平局打破
+						c += int64(totalCnt21[peID]) * 10_000
+						if lag := recentLag[po.ID][peID]; lag > 0 {
+							c += int64(22-lag) * 100
+						}
+						c += int64((sl.personIdx + d) % availCnt)
+
+						cost[rIdx][cIdx] = c
+					}
+				}
+
+				matchedCols := solveMinCostAssignment(cost)
+				for rIdx, po := range unassignedPosts {
+					chosen := slots[matchedCols[rIdx]].person
+					dayLoad[chosen.ID]++
+					setRecord(dStr, po.ID, chosen.ID)
+					dayAssigned[po.ID] = chosen
 				}
 			}
 		}
 
-		prev1Rec := dayRecords[dayTime.AddDate(0, 0, -1).Format("2006-01-02")]
-		prev2Rec := dayRecords[dayTime.AddDate(0, 0, -2).Format("2006-01-02")]
-
-		// 构造槽位列：严格凸代价确保每人每天先分 1 岗，多出岗位均匀分配且轮换兼岗人
-		remCnt := len(unassignedPosts)
-		availCnt := len(availableToday)
-		baseCeil := (len(posts) + availCnt - 1) / availCnt
-		remCeil := (remCnt + availCnt - 1) / availCnt
-
-		type candidateSlot struct {
-			personIdx  int
-			person     Person
-			actualLoad int // 接下该槽位前当天已排岗数 (0=首岗, 1=第二岗...)
-		}
-		var slots []candidateSlot
-		for idx, pe := range availableToday {
-			needSlots := baseCeil - dayLoad[pe.ID]
-			if needSlots < remCeil {
-				needSlots = remCeil
-			}
-			if needSlots > remCnt {
-				needSlots = remCnt
-			}
-			for s := 0; s < needSlots; s++ {
-				slots = append(slots, candidateSlot{
-					personIdx:  idx,
-					person:     pe,
-					actualLoad: dayLoad[pe.ID] + s,
-				})
-			}
-		}
-
-		// 计算代价矩阵 cost[postRow][slotCol]
-		cost := make([][]int64, remCnt)
-		for rIdx, po := range unassignedPosts {
-			cost[rIdx] = make([]int64, len(slots))
-			for cIdx, sl := range slots {
-				peID := sl.person.ID
-				var c int64
-
-				// 优先级 1：当日在岗人数与岗位数平衡（第1岗 0 代价，第2岗 +10^12，第3岗 +2*10^12）
-				c += int64(sl.actualLoad) * 1_000_000_000_000
-				if sl.actualLoad >= 1 {
-					// 多出岗位需一人兼两岗时，近 21 天兼岗次数少的人优先分担
-					c += int64(multiPostDays21[peID]) * 10_000_000_000
-				}
-
-				// 优先级 2：强防连续两天排同一岗位
-				if prev1Rec != nil && prev1Rec[po.ID] == peID {
-					c += 1_000_000_000
-				}
-
-				// 优先级 3：近 21 天内该岗位当值次数最少者优先
-				c += int64(postCnt21[po.ID][peID]) * 10_000_000
-
-				// 优先级 4：规避隔天频繁回马枪同岗（不压倒 21 天次数差，仅在次数相同时错开）
-				if prev2Rec != nil && prev2Rec[po.ID] == peID {
-					c += 1_000_000
-				}
-
-				// 优先级 5：近 21 天全岗位总当值班次均衡 + 最久未值该岗优先 + 日期轮转打破平局
-				c += int64(totalCnt21[peID]) * 10_000
-				if lag := recentLag[po.ID][peID]; lag > 0 {
-					c += int64(22-lag) * 100
-				}
-				c += int64((sl.personIdx + d) % availCnt)
-
-				cost[rIdx][cIdx] = c
-			}
-		}
-
-		matchedCols := solveMinCostAssignment(cost)
-		dayAssigned := make(map[int64]Person, len(posts))
-		for poID, peID := range dayRecords[dStr] {
-			dayAssigned[poID] = activePersonByID[peID]
-		}
-		for rIdx, po := range unassignedPosts {
-			chosen := slots[matchedCols[rIdx]].person
-			dayLoad[chosen.ID]++
-			setRecord(dStr, po.ID, chosen.ID)
-			dayAssigned[po.ID] = chosen
-		}
-
-		// 按岗位默认排序输出当日排班草稿（锁定项已在上方按序加入，此处仅追加新分配项并重排）
-		draft = draft[:len(draft)-(len(posts)-len(unassignedPosts))]
 		for _, po := range posts {
 			pe, ok := dayAssigned[po.ID]
 			if !ok {
@@ -1987,7 +1947,6 @@ func (s *Store) GenerateFairRotaDraftWithLocks(ctx context.Context, startDate st
 	return draft, nil
 }
 
-// solveMinCostAssignment 使用匈牙利算法（Kuhn-Munkres 最短路增广实现）求解 rows <= cols 时的全局最小权匹配
 func solveMinCostAssignment(cost [][]int64) []int {
 	n := len(cost)
 	if n == 0 {
@@ -2057,6 +2016,73 @@ func solveMinCostAssignment(cost [][]int64) []int {
 		}
 	}
 	return ans
+}
+
+func (s *Store) SaveScheduleEntries(ctx context.Context, entries []ScheduleEntry) (int, error) {
+	if len(entries) == 0 {
+		return 0, nil
+	}
+	nowISO := s.NowISO()
+	var saved int
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		for _, e := range entries {
+			if e.PostID <= 0 || e.ScheduleDate == "" {
+				continue
+			}
+			if _, err := time.Parse("2006-01-02", e.ScheduleDate); err != nil {
+				return fmt.Errorf("日期格式错误: %s", e.ScheduleDate)
+			}
+			if e.PersonID <= 0 {
+				_, err := conn.ExecContext(ctx,
+					"DELETE FROM post_schedule WHERE post_id = ? AND schedule_date = ?",
+					e.PostID, e.ScheduleDate)
+				if err != nil {
+					return err
+				}
+				_, _ = conn.ExecContext(ctx, `
+					UPDATE task_instance
+					SET original_assignee_id = NULL, current_assignee_id = NULL
+					WHERE post_id = ? AND business_date = ? AND status = 'pending'
+					  AND original_assignee_id IS NOT NULL
+					  AND original_assignee_id = current_assignee_id`,
+					e.PostID, e.ScheduleDate)
+				continue
+			}
+
+			var active int
+			if err := conn.QueryRowContext(ctx, "SELECT is_active FROM person WHERE id = ?", e.PersonID).Scan(&active); err != nil || active != 1 {
+				return fmt.Errorf("人员(ID=%d)不存在或已停用", e.PersonID)
+			}
+
+			_, err := conn.ExecContext(ctx, `
+				INSERT INTO post_schedule(post_id, schedule_date, person_id, updated_at)
+				VALUES(?, ?, ?, ?)
+				ON CONFLICT(post_id, schedule_date) DO UPDATE SET
+					person_id = excluded.person_id,
+					updated_at = excluded.updated_at`,
+				e.PostID, e.ScheduleDate, e.PersonID, nowISO)
+			if err != nil {
+				return err
+			}
+
+			_, err = conn.ExecContext(ctx, `
+				UPDATE task_instance
+				SET original_assignee_id = ?,
+				    current_assignee_id  = ?
+				WHERE post_id = ?
+				  AND business_date = ?
+				  AND status = 'pending'
+				  AND (current_assignee_id IS NULL OR (original_assignee_id IS NOT NULL AND original_assignee_id = current_assignee_id))`,
+				e.PersonID, e.PersonID, e.PostID, e.ScheduleDate)
+			if err != nil {
+				return err
+			}
+			saved++
+		}
+		s.logger.Info("写入岗位当值排班表", "entries", saved)
+		return nil
+	})
+	return saved, err
 }
 
 // ==================== 排班模板生成 (.xlsx / .csv) 与多格式导入 ====================
@@ -2263,7 +2289,6 @@ func (s *Store) parseScheduleRowsEntries(ctx context.Context, rows [][]string) (
 	return entries, nil
 }
 
-// BuildScheduleTemplateCSV 生成带 UTF-8 BOM 的排班导入 CSV 模板（Excel 双击打开不乱码）
 func (s *Store) BuildScheduleTemplateCSV(ctx context.Context, startDate string, days int) ([]byte, error) {
 	if days <= 0 || days > 31 {
 		days = 7
@@ -2282,7 +2307,7 @@ func (s *Store) BuildScheduleTemplateCSV(ctx context.Context, startDate string, 
 	}
 
 	var buf bytes.Buffer
-	buf.WriteString("\uFEFF") // UTF-8 BOM
+	buf.WriteString("\uFEFF")
 	headers := []string{"日期"}
 	for _, po := range posts {
 		headers = append(headers, csvQuote(po.Name))
@@ -2299,7 +2324,6 @@ func (s *Store) BuildScheduleTemplateCSV(ctx context.Context, startDate string, 
 	return buf.Bytes(), nil
 }
 
-// BuildScheduleTemplateXLSX 使用标准库生成原生 Excel (.xlsx) 排班模板（含下拉选人列表与说明页）
 func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string, days int) ([]byte, error) {
 	if days <= 0 || days > 31 {
 		days = 7
@@ -2333,7 +2357,6 @@ func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string,
 		}
 	}
 
-	// Sheet1: 排班导入表
 	var sh1 bytes.Buffer
 	sh1.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
 	sh1.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
@@ -2343,7 +2366,6 @@ func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string,
 	}
 	sh1.WriteString(`</cols><sheetData>`)
 
-	// 表头行
 	sh1.WriteString(`<row r="1" ht="24" customHeight="1">`)
 	writeXLSXInlineCell(&sh1, 0, 1, "日期", 1)
 	for cIdx, po := range posts {
@@ -2351,7 +2373,6 @@ func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string,
 	}
 	sh1.WriteString(`</row>`)
 
-	// 日期与当值预填行
 	for rIdx, d := range dates {
 		rowNum := rIdx + 2
 		fmt.Fprintf(&sh1, `<row r="%d" ht="21" customHeight="1">`, rowNum)
@@ -2364,7 +2385,6 @@ func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string,
 	}
 	sh1.WriteString(`</sheetData>`)
 
-	// 若在职名单在 Excel 内联下拉长度允许范围内，自动挂载单元格下拉选择框
 	joinedNames := strings.Join(rotaNames, ",")
 	if len(posts) > 0 && len(rotaNames) > 0 && len([]rune(joinedNames)) <= 200 && !strings.ContainsAny(joinedNames, `"`) {
 		lastCol := xlsxColName(len(posts))
@@ -2374,7 +2394,6 @@ func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string,
 	}
 	sh1.WriteString(`</worksheet>`)
 
-	// Sheet2: 填写说明与可用伙伴名单
 	var sh2 bytes.Buffer
 	sh2.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
 	sh2.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
@@ -2546,7 +2565,6 @@ func excelSerialToDate(serial float64, date1904 bool, loc *time.Location) string
 		base := time.Date(1904, 1, 1, 0, 0, 0, 0, loc)
 		return base.AddDate(0, 0, days).Format("2006-01-02")
 	}
-	// Excel 1900 日期系统将 1900-02-29 误算为闰日，serial >= 60 时基准为 1899-12-30
 	if days < 60 {
 		base := time.Date(1899, 12, 31, 0, 0, 0, 0, loc)
 		return base.AddDate(0, 0, days).Format("2006-01-02")
@@ -2555,7 +2573,6 @@ func excelSerialToDate(serial float64, date1904 bool, loc *time.Location) string
 	return base.AddDate(0, 0, days).Format("2006-01-02")
 }
 
-// parseXLSXRows 原生解析 .xlsx 第一个工作表的行列文本（过滤中文拼音 <rPh>、补齐稀疏空列、自动转换日期序列号）
 func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
 	if len(raw) < 4 {
 		return nil, errors.New("文件内容为空或损坏")
@@ -2585,7 +2602,6 @@ func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
 		return io.ReadAll(io.LimitReader(rc, 8<<20))
 	}
 
-	// 检查是否启用 1904 日期系统并定位第一张工作表路径
 	date1904 := false
 	sheetPath := "xl/worksheets/sheet1.xml"
 	if wbBytes, rErr := readZipEntry("xl/workbook.xml"); rErr == nil {
@@ -2634,7 +2650,6 @@ func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
 		}
 	}
 
-	// 解析 sharedStrings.xml（跳过输入法注音 <rPh> 节点）
 	var sharedStrings []string
 	if ssBytes, rErr := readZipEntry("xl/sharedStrings.xml"); rErr == nil {
 		dec := xml.NewDecoder(bytes.NewReader(ssBytes))
@@ -2675,7 +2690,6 @@ func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
 		}
 	}
 
-	// 解析工作表行列
 	shBytes, err := readZipEntry(sheetPath)
 	if err != nil {
 		return nil, errors.New("Excel 文件中未找到有效的工作表数据")
@@ -2780,209 +2794,6 @@ func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
 	return rows, nil
 }
 
-func (s *Store) SaveScheduleEntries(ctx context.Context, entries []ScheduleEntry) (int, error) {
-	if len(entries) == 0 {
-		return 0, nil
-	}
-	nowISO := s.NowISO()
-	var saved int
-	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		for _, e := range entries {
-			if e.PostID <= 0 || e.ScheduleDate == "" {
-				continue
-			}
-			if _, err := time.Parse("2006-01-02", e.ScheduleDate); err != nil {
-				return fmt.Errorf("日期格式错误: %s", e.ScheduleDate)
-			}
-			if e.PersonID <= 0 {
-				_, err := conn.ExecContext(ctx,
-					"DELETE FROM post_schedule WHERE post_id = ? AND schedule_date = ?",
-					e.PostID, e.ScheduleDate)
-				if err != nil {
-					return err
-				}
-				// 仅清理按排班自动生成（original_assignee_id = current_assignee_id）的任务，绝不清空手动指定了专属人的任务
-				_, _ = conn.ExecContext(ctx, `
-					UPDATE task_instance
-					SET original_assignee_id = NULL, current_assignee_id = NULL
-					WHERE post_id = ? AND business_date = ? AND status = 'pending'
-					  AND original_assignee_id IS NOT NULL
-					  AND original_assignee_id = current_assignee_id`,
-					e.PostID, e.ScheduleDate)
-				continue
-			}
-
-			var active int
-			if err := conn.QueryRowContext(ctx, "SELECT is_active FROM person WHERE id = ?", e.PersonID).Scan(&active); err != nil || active != 1 {
-				return fmt.Errorf("人员(ID=%d)不存在或已停用", e.PersonID)
-			}
-
-			_, err := conn.ExecContext(ctx, `
-				INSERT INTO post_schedule(post_id, schedule_date, person_id, updated_at)
-				VALUES(?, ?, ?, ?)
-				ON CONFLICT(post_id, schedule_date) DO UPDATE SET
-					person_id = excluded.person_id,
-					updated_at = excluded.updated_at`,
-				e.PostID, e.ScheduleDate, e.PersonID, nowISO)
-			if err != nil {
-				return err
-			}
-
-			// 同步更新未发生手动交接、且非显式指定专属复核人的待办任务
-			_, err = conn.ExecContext(ctx, `
-				UPDATE task_instance
-				SET original_assignee_id = ?,
-				    current_assignee_id  = ?
-				WHERE post_id = ?
-				  AND business_date = ?
-				  AND status = 'pending'
-				  AND (current_assignee_id IS NULL OR (original_assignee_id IS NOT NULL AND original_assignee_id = current_assignee_id))`,
-				e.PersonID, e.PersonID, e.PostID, e.ScheduleDate)
-			if err != nil {
-				return err
-			}
-			saved++
-		}
-		s.logger.Info("写入岗位当值排班表", "entries", saved)
-		return nil
-	})
-	return saved, err
-}
-
-func (s *Store) ImportScheduleText(ctx context.Context, rawText string) (int, error) {
-	posts, err := s.ListPosts(ctx, true)
-	if err != nil {
-		return 0, err
-	}
-	people, err := s.ListPeople(ctx, true)
-	if err != nil {
-		return 0, err
-	}
-	postByName := make(map[string]int64)
-	for _, p := range posts {
-		postByName[strings.TrimSpace(p.Name)] = p.ID
-	}
-	personByName := make(map[string]int64)
-	for _, p := range people {
-		personByName[strings.TrimSpace(p.Nickname)] = p.ID
-	}
-
-	rawText = strings.TrimPrefix(rawText, "\uFEFF")
-	rawLines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
-	var rows [][]string
-	for _, line := range rawLines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		sep := ","
-		if strings.Contains(line, "\t") {
-			sep = "\t"
-		} else if strings.Contains(line, "，") && !strings.Contains(line, ",") {
-			sep = "，"
-		}
-		cols := strings.Split(line, sep)
-		for i := range cols {
-			cols[i] = strings.Trim(strings.TrimSpace(cols[i]), `"`)
-		}
-		rows = append(rows, cols)
-	}
-	if len(rows) == 0 {
-		return 0, errors.New("未识别到有效排班内容")
-	}
-
-	normalizeDate := func(d string) (string, bool) {
-		d = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(d), "/", "-"), ".", "-")
-		for _, layout := range []string{"2006-01-02", "2006-1-2"} {
-			if t, err := time.ParseInLocation(layout, d, s.loc); err == nil {
-				return t.Format("2006-01-02"), true
-			}
-		}
-		return "", false
-	}
-
-	var entries []ScheduleEntry
-	firstRow := rows[0]
-	_, firstCellIsDate := normalizeDate(firstRow[0])
-
-	isMatrix := false
-	if !firstCellIsDate && len(firstRow) >= 2 {
-		matchedPosts := 0
-		for _, colName := range firstRow[1:] {
-			if _, ok := postByName[colName]; ok {
-				matchedPosts++
-			}
-		}
-		if matchedPosts > 0 {
-			isMatrix = true
-		}
-	}
-
-	if isMatrix {
-		colPostID := make(map[int]int64)
-		for idx := 1; idx < len(firstRow); idx++ {
-			if firstRow[idx] == "" {
-				continue
-			}
-			pid, ok := postByName[firstRow[idx]]
-			if !ok {
-				return 0, fmt.Errorf("表头中的岗位「%s」不存在或未启用", firstRow[idx])
-			}
-			colPostID[idx] = pid
-		}
-		for rIdx := 1; rIdx < len(rows); rIdx++ {
-			r := rows[rIdx]
-			if len(r) == 0 || r[0] == "" {
-				continue
-			}
-			dStr, ok := normalizeDate(r[0])
-			if !ok {
-				return 0, fmt.Errorf("第 %d 行日期「%s」格式不正确，请使用 YYYY-MM-DD", rIdx+1, r[0])
-			}
-			for cIdx := 1; cIdx < len(r); cIdx++ {
-				postID, hasCol := colPostID[cIdx]
-				if !hasCol || r[cIdx] == "" || r[cIdx] == "-" {
-					continue
-				}
-				peID, ok := personByName[r[cIdx]]
-				if !ok {
-					return 0, fmt.Errorf("第 %d 行人员「%s」不存在或已停用", rIdx+1, r[cIdx])
-				}
-				entries = append(entries, ScheduleEntry{ScheduleDate: dStr, PostID: postID, PersonID: peID})
-			}
-		}
-	} else {
-		startIdx := 0
-		if !firstCellIsDate {
-			startIdx = 1
-		}
-		for rIdx := startIdx; rIdx < len(rows); rIdx++ {
-			r := rows[rIdx]
-			if len(r) < 3 {
-				return 0, fmt.Errorf("第 %d 行列数不足（需包含：日期,岗位名称,当值人昵称）", rIdx+1)
-			}
-			dStr, ok := normalizeDate(r[0])
-			if !ok {
-				return 0, fmt.Errorf("第 %d 行日期「%s」格式不正确", rIdx+1, r[0])
-			}
-			poID, ok := postByName[r[1]]
-			if !ok {
-				return 0, fmt.Errorf("第 %d 行岗位「%s」不存在或未启用", rIdx+1, r[1])
-			}
-			peID, ok := personByName[r[2]]
-			if !ok {
-				return 0, fmt.Errorf("第 %d 行人员「%s」不存在或已停用", rIdx+1, r[2])
-			}
-			entries = append(entries, ScheduleEntry{ScheduleDate: dStr, PostID: poID, PersonID: peID})
-		}
-	}
-
-	if len(entries) == 0 {
-		return 0, errors.New("未解析出任何有效的排班记录")
-	}
-	return s.SaveScheduleEntries(ctx, entries)
-}
-
 // ==================== 临时任务（支持直派专属复核伙伴 reviewer_id） ====================
 
 type AdhocInput struct {
@@ -2992,7 +2803,7 @@ type AdhocInput struct {
 	PostID       *int64 `json:"post_id"`
 	AssigneeID   *int64 `json:"assignee_id"`
 	NeedReview   bool   `json:"need_review"`
-	ReviewerID   *int64 `json:"reviewer_id"` // 当无岗位纯直派个人且勾选需复核时必填；有岗位时可选覆盖
+	ReviewerID   *int64 `json:"reviewer_id"`
 }
 
 func (s *Store) CreateAdhocTask(ctx context.Context, in AdhocInput) (int64, error) {
@@ -3014,7 +2825,6 @@ func (s *Store) CreateAdhocTask(ctx context.Context, in AdhocInput) (int64, erro
 	if !hasPost && !hasAssignee {
 		return 0, errors.New("请至少指定当值伙伴或关联岗位")
 	}
-	// 核心业务规则：纯个人直派（无关联岗位）如果勾选了“次日复核”，因没有次日接班岗位，必须明确指定由谁来复核！
 	if in.NeedReview && !hasPost && !hasReviewer {
 		return 0, errors.New("纯个人直派任务（未关联岗位）开启次日复核时，必须指定「次日复核伙伴」")
 	}
@@ -3032,7 +2842,6 @@ func (s *Store) CreateAdhocTask(ctx context.Context, in AdhocInput) (int64, erro
 			if err := conn.QueryRowContext(ctx, "SELECT is_active FROM person WHERE id = ?", *in.AssigneeID).Scan(&act); err != nil || act != 1 {
 				return errors.New("指定的当值伙伴不存在或已停用")
 			}
-			// 若管理员明确点名直派给某人，original_assignee_id 设为 NULL 防止被排班表覆盖，仅当未点名走岗位排班时才联动
 			currAssignee = *in.AssigneeID
 		} else if hasPost {
 			schedPerson := resolveScheduledPersonTx(ctx, conn, *in.PostID, in.BusinessDate)
@@ -3281,7 +3090,6 @@ func (s *Store) CompleteTask(ctx context.Context, taskID, completedByID int64, o
 			return ErrInvalidStatus
 		}
 
-		// 若在今天补打勾“昨天”遗漏的需复核任务，立即为今天实时确保复核单就绪
 		if curr.NeedReview {
 			if bizT, pErr := time.ParseInLocation("2006-01-02", curr.BusinessDate, s.loc); pErr == nil {
 				nextDayStr := bizT.AddDate(0, 0, 1).Format("2006-01-02")
@@ -3442,7 +3250,6 @@ func (s *Store) CancelAdhocTask(ctx context.Context, taskID int64, operator Pers
 		if err != nil {
 			return err
 		}
-		// 若该临时任务曾派生过尚未处理的复核单，一并取消
 		_, _ = conn.ExecContext(ctx, `
 			UPDATE task_instance
 			SET status = 'cancelled', cancelled_by = ?, cancelled_at = ?
