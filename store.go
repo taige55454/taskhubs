@@ -1,15 +1,20 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -1651,6 +1656,14 @@ func (s *Store) GetScheduleRange(ctx context.Context, startDate string, days int
 }
 
 func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, days int) ([]ScheduleEntry, error) {
+	return s.GenerateFairRotaDraftWithLocks(ctx, startDate, days, true, nil)
+}
+
+// GenerateFairRotaDraftWithLocks 生成公平轮询排班草稿：
+// 1. 动态滑窗统计每日前推 21 天 [T_d-21d, T_d) 内每人每岗真实当值次数（融合排班记录、临时调岗与整岗任务交接）；
+// 2. 锁定历史日期、可选保留今日排班 (keepToday) 及前端实时手改锁定项 (lockedEntries)，其余预排日自动重平衡；
+// 3. 每日采用匈牙利算法求全局最小代价匹配：跳过休息伙伴 -> 优先每人每天 1 岗（多出岗位均匀分配并轮换兼岗负担） -> 强防连续同岗 -> 21天同岗最少优先。
+func (s *Store) GenerateFairRotaDraftWithLocks(ctx context.Context, startDate string, days int, keepToday bool, lockedEntries []ScheduleEntry) ([]ScheduleEntry, error) {
 	if days < 1 {
 		days = 1
 	}
@@ -1662,6 +1675,8 @@ func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, day
 		start = s.Now()
 	}
 	startStr := start.Format("2006-01-02")
+	windowStartStr := start.AddDate(0, 0, -21).Format("2006-01-02")
+	todayStr := s.TodayStr()
 
 	posts, err := s.ListPosts(ctx, true)
 	if err != nil || len(posts) == 0 {
@@ -1672,8 +1687,10 @@ func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, day
 		return nil, err
 	}
 
+	activePersonByID := make(map[int64]Person, len(allPeople))
 	var baseCandidates []Person
 	for _, p := range allPeople {
+		activePersonByID[p.ID] = p
 		if p.InRota {
 			baseCandidates = append(baseCandidates, p)
 		}
@@ -1682,41 +1699,147 @@ func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, day
 		baseCandidates = allPeople
 	}
 
-	postCnt := make(map[int64]map[int64]int)
-	lastDate := make(map[int64]map[int64]string)
-	totalCnt := make(map[int64]int)
-	for _, po := range posts {
-		postCnt[po.ID] = make(map[int64]int)
-		lastDate[po.ID] = make(map[int64]string)
+	// dayRecords[date][postID] = personID 记录滑窗期与排班期内的有效当值人
+	dayRecords := make(map[string]map[int64]int64)
+	lockedMap := make(map[string]map[int64]int64)
+	setRecord := func(d string, poID, peID int64) {
+		if dayRecords[d] == nil {
+			dayRecords[d] = make(map[int64]int64)
+		}
+		dayRecords[d][poID] = peID
+	}
+	setLocked := func(d string, poID, peID int64) {
+		if lockedMap[d] == nil {
+			lockedMap[d] = make(map[int64]int64)
+		}
+		lockedMap[d][poID] = peID
 	}
 
+	// 1) 加载排班窗口之前（以及截止今日）已保存的排班记录；未来待重排区间不加载旧预排，以便重新平衡
+	queryUpper := startStr
+	if todayStr >= startStr {
+		queryUpper = todayStr
+	}
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT post_id, person_id, COUNT(1), MAX(schedule_date)
+		SELECT schedule_date, post_id, person_id
 		FROM post_schedule
-		WHERE schedule_date < ?
-		GROUP BY post_id, person_id`, startStr)
+		WHERE schedule_date >= ? AND schedule_date <= ?`, windowStartStr, queryUpper)
 	if err == nil {
 		for rows.Next() {
+			var d string
 			var poID, peID int64
-			var cnt int
-			var maxD sql.NullString
-			if rows.Scan(&poID, &peID, &cnt, &maxD) == nil {
-				if postCnt[poID] == nil {
-					postCnt[poID] = make(map[int64]int)
-					lastDate[poID] = make(map[int64]string)
+			if rows.Scan(&d, &poID, &peID) == nil {
+				if _, ok := activePersonByID[peID]; !ok {
+					continue
 				}
-				postCnt[poID][peID] = cnt
-				lastDate[poID][peID] = maxD.String
-				totalCnt[peID] += cnt
+				if d < startStr || d < todayStr {
+					setRecord(d, poID, peID)
+					if d >= startStr {
+						setLocked(d, poID, peID)
+					}
+				} else if d == todayStr && keepToday && len(lockedEntries) == 0 {
+					setRecord(d, poID, peID)
+					setLocked(d, poID, peID)
+				}
 			}
 		}
 		rows.Close()
 	}
 
+	// 2) 穿透感知任务交接产生的实际调岗：若某日某岗周期任务已整体交接给另一位在职伙伴，按实际接手人计入统计
+	tRows, err := s.readDB.QueryContext(ctx, `
+		SELECT business_date, post_id, current_assignee_id, COUNT(1) AS cnt,
+		       SUM(CASE WHEN original_assignee_id IS NOT NULL AND original_assignee_id != current_assignee_id THEN 1 ELSE 0 END) AS ho_cnt
+		FROM task_instance
+		WHERE business_date >= ? AND business_date <= ?
+		  AND source = 'template'
+		  AND post_id IS NOT NULL
+		  AND current_assignee_id IS NOT NULL
+		  AND status != 'cancelled'
+		GROUP BY business_date, post_id, current_assignee_id
+		ORDER BY business_date ASC, post_id ASC, cnt DESC`, windowStartStr, todayStr)
+	if err == nil {
+		type domAssign struct {
+			personID int64
+			cnt      int
+			hoCnt    int
+			total    int
+		}
+		domMap := make(map[string]*domAssign)
+		for tRows.Next() {
+			var d string
+			var poID, peID int64
+			var cnt, hoCnt int
+			if tRows.Scan(&d, &poID, &peID, &cnt, &hoCnt) == nil {
+				key := fmt.Sprintf("%s_%d", d, poID)
+				cur, exists := domMap[key]
+				if !exists {
+					domMap[key] = &domAssign{personID: peID, cnt: cnt, hoCnt: hoCnt, total: cnt}
+				} else {
+					cur.total += cnt
+				}
+			}
+		}
+		tRows.Close()
+
+		for key, dom := range domMap {
+			if dom.hoCnt <= 0 || dom.cnt*2 <= dom.total {
+				continue
+			}
+			if _, ok := activePersonByID[dom.personID]; !ok {
+				continue
+			}
+			parts := strings.SplitN(key, "_", 2)
+			d := parts[0]
+			poID, _ := strconv.ParseInt(parts[1], 10, 64)
+			if d < startStr || d < todayStr || (d == todayStr && keepToday && len(lockedEntries) == 0) {
+				setRecord(d, poID, dom.personID)
+				if d >= startStr {
+					setLocked(d, poID, dom.personID)
+				}
+			}
+		}
+	}
+
+	// 3) 叠加前端实时传入的手动锁定/当天临时调岗项（最高优先级）
+	for _, le := range lockedEntries {
+		if le.PostID <= 0 || le.PersonID <= 0 || le.ScheduleDate == "" {
+			continue
+		}
+		if _, ok := activePersonByID[le.PersonID]; !ok {
+			continue
+		}
+		setRecord(le.ScheduleDate, le.PostID, le.PersonID)
+		setLocked(le.ScheduleDate, le.PostID, le.PersonID)
+	}
+
+	// 4) 逐日推进排班：每天基于前 21 天真实+已推演记录做匈牙利全局最优分配
 	var draft []ScheduleEntry
 	for d := 0; d < days; d++ {
 		dayTime := start.AddDate(0, 0, d)
 		dStr := dayTime.Format("2006-01-02")
+
+		dayLoad := make(map[int64]int)
+		var unassignedPosts []Post
+		for _, po := range posts {
+			if lockedPeID := lockedMap[dStr][po.ID]; lockedPeID > 0 {
+				pe := activePersonByID[lockedPeID]
+				dayLoad[lockedPeID]++
+				setRecord(dStr, po.ID, lockedPeID)
+				draft = append(draft, ScheduleEntry{
+					ScheduleDate: dStr,
+					PostID:       po.ID,
+					PostName:     po.Name,
+					PersonID:     lockedPeID,
+					PersonName:   pe.Nickname,
+				})
+			} else {
+				unassignedPosts = append(unassignedPosts, po)
+			}
+		}
+		if len(unassignedPosts) == 0 {
+			continue
+		}
 
 		var availableToday []Person
 		for _, p := range baseCandidates {
@@ -1728,45 +1851,933 @@ func (s *Store) GenerateFairRotaDraft(ctx context.Context, startDate string, day
 			continue
 		}
 
-		dayLoad := make(map[int64]int)
+		// 统计 [dayTime - 21天, dayTime - 1天] 滑窗内的各项指标
+		postCnt21 := make(map[int64]map[int64]int, len(posts))
+		recentLag := make(map[int64]map[int64]int, len(posts)) // 距离最近一次值该岗的天数 1..21
 		for _, po := range posts {
-			sorted := make([]Person, len(availableToday))
-			copy(sorted, availableToday)
-			sort.Slice(sorted, func(i, j int) bool {
-				pi, pj := sorted[i], sorted[j]
-				if dayLoad[pi.ID] != dayLoad[pj.ID] {
-					return dayLoad[pi.ID] < dayLoad[pj.ID]
-				}
-				ci, cj := postCnt[po.ID][pi.ID], postCnt[po.ID][pj.ID]
-				if ci != cj {
-					return ci < cj
-				}
-				if totalCnt[pi.ID] != totalCnt[pj.ID] {
-					return totalCnt[pi.ID] < totalCnt[pj.ID]
-				}
-				li, lj := lastDate[po.ID][pi.ID], lastDate[po.ID][pj.ID]
-				if li != lj {
-					return li < lj
-				}
-				return pi.ID < pj.ID
-			})
+			postCnt21[po.ID] = make(map[int64]int)
+			recentLag[po.ID] = make(map[int64]int)
+		}
+		totalCnt21 := make(map[int64]int)
+		multiPostDays21 := make(map[int64]int) // 近21天承担“单日兼多岗”的天数
 
-			chosen := sorted[0]
+		for back := 1; back <= 21; back++ {
+			bStr := dayTime.AddDate(0, 0, -back).Format("2006-01-02")
+			rec := dayRecords[bStr]
+			if len(rec) == 0 {
+				continue
+			}
+			perDayCnt := make(map[int64]int)
+			for poID, peID := range rec {
+				if postCnt21[poID] != nil {
+					postCnt21[poID][peID]++
+					if recentLag[poID][peID] == 0 {
+						recentLag[poID][peID] = back
+					}
+				}
+				totalCnt21[peID]++
+				perDayCnt[peID]++
+			}
+			for peID, c := range perDayCnt {
+				if c >= 2 {
+					multiPostDays21[peID] += c - 1
+				}
+			}
+		}
+
+		prev1Rec := dayRecords[dayTime.AddDate(0, 0, -1).Format("2006-01-02")]
+		prev2Rec := dayRecords[dayTime.AddDate(0, 0, -2).Format("2006-01-02")]
+
+		// 构造槽位列：严格凸代价确保每人每天先分 1 岗，多出岗位均匀分配且轮换兼岗人
+		remCnt := len(unassignedPosts)
+		availCnt := len(availableToday)
+		baseCeil := (len(posts) + availCnt - 1) / availCnt
+		remCeil := (remCnt + availCnt - 1) / availCnt
+
+		type candidateSlot struct {
+			personIdx  int
+			person     Person
+			actualLoad int // 接下该槽位前当天已排岗数 (0=首岗, 1=第二岗...)
+		}
+		var slots []candidateSlot
+		for idx, pe := range availableToday {
+			needSlots := baseCeil - dayLoad[pe.ID]
+			if needSlots < remCeil {
+				needSlots = remCeil
+			}
+			if needSlots > remCnt {
+				needSlots = remCnt
+			}
+			for s := 0; s < needSlots; s++ {
+				slots = append(slots, candidateSlot{
+					personIdx:  idx,
+					person:     pe,
+					actualLoad: dayLoad[pe.ID] + s,
+				})
+			}
+		}
+
+		// 计算代价矩阵 cost[postRow][slotCol]
+		cost := make([][]int64, remCnt)
+		for rIdx, po := range unassignedPosts {
+			cost[rIdx] = make([]int64, len(slots))
+			for cIdx, sl := range slots {
+				peID := sl.person.ID
+				var c int64
+
+				// 优先级 1：当日在岗人数与岗位数平衡（第1岗 0 代价，第2岗 +10^12，第3岗 +2*10^12）
+				c += int64(sl.actualLoad) * 1_000_000_000_000
+				if sl.actualLoad >= 1 {
+					// 多出岗位需一人兼两岗时，近 21 天兼岗次数少的人优先分担
+					c += int64(multiPostDays21[peID]) * 10_000_000_000
+				}
+
+				// 优先级 2：强防连续两天排同一岗位
+				if prev1Rec != nil && prev1Rec[po.ID] == peID {
+					c += 1_000_000_000
+				}
+
+				// 优先级 3：近 21 天内该岗位当值次数最少者优先
+				c += int64(postCnt21[po.ID][peID]) * 10_000_000
+
+				// 优先级 4：规避隔天频繁回马枪同岗（不压倒 21 天次数差，仅在次数相同时错开）
+				if prev2Rec != nil && prev2Rec[po.ID] == peID {
+					c += 1_000_000
+				}
+
+				// 优先级 5：近 21 天全岗位总当值班次均衡 + 最久未值该岗优先 + 日期轮转打破平局
+				c += int64(totalCnt21[peID]) * 10_000
+				if lag := recentLag[po.ID][peID]; lag > 0 {
+					c += int64(22-lag) * 100
+				}
+				c += int64((sl.personIdx + d) % availCnt)
+
+				cost[rIdx][cIdx] = c
+			}
+		}
+
+		matchedCols := solveMinCostAssignment(cost)
+		dayAssigned := make(map[int64]Person, len(posts))
+		for poID, peID := range dayRecords[dStr] {
+			dayAssigned[poID] = activePersonByID[peID]
+		}
+		for rIdx, po := range unassignedPosts {
+			chosen := slots[matchedCols[rIdx]].person
 			dayLoad[chosen.ID]++
-			postCnt[po.ID][chosen.ID]++
-			totalCnt[chosen.ID]++
-			lastDate[po.ID][chosen.ID] = dStr
+			setRecord(dStr, po.ID, chosen.ID)
+			dayAssigned[po.ID] = chosen
+		}
 
+		// 按岗位默认排序输出当日排班草稿（锁定项已在上方按序加入，此处仅追加新分配项并重排）
+		draft = draft[:len(draft)-(len(posts)-len(unassignedPosts))]
+		for _, po := range posts {
+			pe, ok := dayAssigned[po.ID]
+			if !ok {
+				continue
+			}
 			draft = append(draft, ScheduleEntry{
 				ScheduleDate: dStr,
 				PostID:       po.ID,
 				PostName:     po.Name,
-				PersonID:     chosen.ID,
-				PersonName:   chosen.Nickname,
+				PersonID:     pe.ID,
+				PersonName:   pe.Nickname,
 			})
 		}
 	}
 	return draft, nil
+}
+
+// solveMinCostAssignment 使用匈牙利算法（Kuhn-Munkres 最短路增广实现）求解 rows <= cols 时的全局最小权匹配
+func solveMinCostAssignment(cost [][]int64) []int {
+	n := len(cost)
+	if n == 0 {
+		return nil
+	}
+	m := len(cost[0])
+	const inf int64 = 1 << 60
+
+	u := make([]int64, n+1)
+	v := make([]int64, m+1)
+	p := make([]int, m+1)
+	way := make([]int, m+1)
+
+	for i := 1; i <= n; i++ {
+		p[0] = i
+		j0 := 0
+		minv := make([]int64, m+1)
+		used := make([]bool, m+1)
+		for j := 1; j <= m; j++ {
+			minv[j] = inf
+		}
+		for {
+			used[j0] = true
+			i0 := p[j0]
+			delta := inf
+			j1 := 0
+			for j := 1; j <= m; j++ {
+				if !used[j] {
+					cur := cost[i0-1][j-1] - u[i0] - v[j]
+					if cur < minv[j] {
+						minv[j] = cur
+						way[j] = j0
+					}
+					if minv[j] < delta {
+						delta = minv[j]
+						j1 = j
+					}
+				}
+			}
+			for j := 0; j <= m; j++ {
+				if used[j] {
+					u[p[j]] += delta
+					v[j] -= delta
+				} else {
+					minv[j] -= delta
+				}
+			}
+			j0 = j1
+			if p[j0] == 0 {
+				break
+			}
+		}
+		for {
+			j1 := way[j0]
+			p[j0] = p[j1]
+			j0 = j1
+			if j0 == 0 {
+				break
+			}
+		}
+	}
+
+	ans := make([]int, n)
+	for j := 1; j <= m; j++ {
+		if p[j] > 0 {
+			ans[p[j]-1] = j - 1
+		}
+	}
+	return ans
+}
+
+// ==================== 排班模板生成 (.xlsx / .csv) 与多格式导入 ====================
+
+func (s *Store) ImportScheduleText(ctx context.Context, rawText string) (int, error) {
+	entries, err := s.parseScheduleTextEntries(ctx, rawText)
+	if err != nil {
+		return 0, err
+	}
+	return s.SaveScheduleEntries(ctx, entries)
+}
+
+func (s *Store) ImportScheduleXLSX(ctx context.Context, rawBytes []byte, dryRun bool) (int, string, error) {
+	rows, err := parseXLSXRows(rawBytes, s.loc)
+	if err != nil {
+		return 0, "", err
+	}
+	var lines []string
+	for _, r := range rows {
+		nonEmpty := false
+		for _, cell := range r {
+			if strings.TrimSpace(cell) != "" {
+				nonEmpty = true
+				break
+			}
+		}
+		if nonEmpty {
+			lines = append(lines, strings.Join(r, "\t"))
+		}
+	}
+	preview := strings.Join(lines, "\n")
+	entries, err := s.parseScheduleRowsEntries(ctx, rows)
+	if err != nil {
+		return 0, preview, err
+	}
+	if dryRun {
+		return len(entries), preview, nil
+	}
+	saved, err := s.SaveScheduleEntries(ctx, entries)
+	return saved, preview, err
+}
+
+func (s *Store) parseScheduleTextEntries(ctx context.Context, rawText string) ([]ScheduleEntry, error) {
+	rawText = strings.TrimPrefix(rawText, "\uFEFF")
+	rawLines := strings.Split(strings.ReplaceAll(rawText, "\r\n", "\n"), "\n")
+	var rows [][]string
+	for _, line := range rawLines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		sep := ","
+		if strings.Contains(line, "\t") {
+			sep = "\t"
+		} else if strings.Contains(line, "，") && !strings.Contains(line, ",") {
+			sep = "，"
+		}
+		cols := strings.Split(line, sep)
+		for i := range cols {
+			cols[i] = strings.Trim(strings.TrimSpace(cols[i]), `"`)
+		}
+		rows = append(rows, cols)
+	}
+	return s.parseScheduleRowsEntries(ctx, rows)
+}
+
+func (s *Store) parseScheduleRowsEntries(ctx context.Context, rows [][]string) ([]ScheduleEntry, error) {
+	var cleanRows [][]string
+	for _, r := range rows {
+		hasVal := false
+		trimmed := make([]string, len(r))
+		for i, c := range r {
+			trimmed[i] = strings.Trim(strings.TrimSpace(c), `"`)
+			if trimmed[i] != "" {
+				hasVal = true
+			}
+		}
+		if hasVal {
+			cleanRows = append(cleanRows, trimmed)
+		}
+	}
+	if len(cleanRows) == 0 {
+		return nil, errors.New("未识别到有效排班内容")
+	}
+
+	posts, err := s.ListPosts(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	people, err := s.ListPeople(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	postByName := make(map[string]int64, len(posts))
+	for _, p := range posts {
+		postByName[strings.TrimSpace(p.Name)] = p.ID
+	}
+	personByName := make(map[string]int64, len(people))
+	for _, p := range people {
+		personByName[strings.TrimSpace(p.Nickname)] = p.ID
+	}
+
+	normalizeDate := func(d string) (string, bool) {
+		d = strings.TrimSpace(d)
+		if idx := strings.IndexAny(d, " (（"); idx > 0 {
+			d = strings.TrimSpace(d[:idx])
+		}
+		if f, fErr := strconv.ParseFloat(d, 64); fErr == nil && f >= 36526 && f <= 73050 {
+			return excelSerialToDate(f, false, s.loc), true
+		}
+		d = strings.ReplaceAll(d, "年", "-")
+		d = strings.ReplaceAll(d, "月", "-")
+		d = strings.TrimSuffix(strings.TrimSuffix(d, "日"), "号")
+		d = strings.ReplaceAll(strings.ReplaceAll(d, "/", "-"), ".", "-")
+		for _, layout := range []string{"2006-01-02", "2006-1-2"} {
+			if t, pErr := time.ParseInLocation(layout, d, s.loc); pErr == nil {
+				return t.Format("2006-01-02"), true
+			}
+		}
+		return "", false
+	}
+
+	var entries []ScheduleEntry
+	firstRow := cleanRows[0]
+	_, firstCellIsDate := normalizeDate(firstRow[0])
+
+	isMatrix := false
+	if !firstCellIsDate && len(firstRow) >= 2 {
+		matchedPosts := 0
+		for _, colName := range firstRow[1:] {
+			if _, ok := postByName[colName]; ok {
+				matchedPosts++
+			}
+		}
+		if matchedPosts > 0 {
+			isMatrix = true
+		}
+	}
+
+	if isMatrix {
+		colPostID := make(map[int]int64)
+		for idx := 1; idx < len(firstRow); idx++ {
+			if firstRow[idx] == "" {
+				continue
+			}
+			pid, ok := postByName[firstRow[idx]]
+			if !ok {
+				return nil, fmt.Errorf("表头中的岗位「%s」不存在或未启用", firstRow[idx])
+			}
+			colPostID[idx] = pid
+		}
+		for rIdx := 1; rIdx < len(cleanRows); rIdx++ {
+			r := cleanRows[rIdx]
+			if len(r) == 0 || r[0] == "" {
+				continue
+			}
+			dStr, ok := normalizeDate(r[0])
+			if !ok {
+				return nil, fmt.Errorf("第 %d 行日期「%s」格式不正确，请使用 YYYY-MM-DD", rIdx+1, r[0])
+			}
+			for cIdx := 1; cIdx < len(r); cIdx++ {
+				postID, hasCol := colPostID[cIdx]
+				cell := strings.TrimSuffix(r[cIdx], "(休)")
+				if !hasCol || cell == "" || cell == "-" || cell == "--" {
+					continue
+				}
+				peID, ok := personByName[cell]
+				if !ok {
+					return nil, fmt.Errorf("第 %d 行人员「%s」不存在或已停用", rIdx+1, cell)
+				}
+				entries = append(entries, ScheduleEntry{ScheduleDate: dStr, PostID: postID, PersonID: peID})
+			}
+		}
+	} else {
+		startIdx := 0
+		if !firstCellIsDate {
+			startIdx = 1
+		}
+		for rIdx := startIdx; rIdx < len(cleanRows); rIdx++ {
+			r := cleanRows[rIdx]
+			if len(r) < 3 {
+				return nil, fmt.Errorf("第 %d 行列数不足（需包含：日期,岗位名称,当值人昵称）", rIdx+1)
+			}
+			dStr, ok := normalizeDate(r[0])
+			if !ok {
+				return nil, fmt.Errorf("第 %d 行日期「%s」格式不正确", rIdx+1, r[0])
+			}
+			poID, ok := postByName[r[1]]
+			if !ok {
+				return nil, fmt.Errorf("第 %d 行岗位「%s」不存在或未启用", rIdx+1, r[1])
+			}
+			cell := strings.TrimSuffix(r[2], "(休)")
+			peID, ok := personByName[cell]
+			if !ok {
+				return nil, fmt.Errorf("第 %d 行人员「%s」不存在或已停用", rIdx+1, cell)
+			}
+			entries = append(entries, ScheduleEntry{ScheduleDate: dStr, PostID: poID, PersonID: peID})
+		}
+	}
+
+	if len(entries) == 0 {
+		return nil, errors.New("未解析出任何有效的排班记录")
+	}
+	return entries, nil
+}
+
+// BuildScheduleTemplateCSV 生成带 UTF-8 BOM 的排班导入 CSV 模板（Excel 双击打开不乱码）
+func (s *Store) BuildScheduleTemplateCSV(ctx context.Context, startDate string, days int) ([]byte, error) {
+	if days <= 0 || days > 31 {
+		days = 7
+	}
+	posts, err := s.ListPosts(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	dates, existing, err := s.GetScheduleRange(ctx, startDate, days)
+	if err != nil {
+		return nil, err
+	}
+	existMap := make(map[string]string, len(existing))
+	for _, e := range existing {
+		existMap[fmt.Sprintf("%s_%d", e.ScheduleDate, e.PostID)] = e.PersonName
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString("\uFEFF") // UTF-8 BOM
+	headers := []string{"日期"}
+	for _, po := range posts {
+		headers = append(headers, csvQuote(po.Name))
+	}
+	buf.WriteString(strings.Join(headers, ",") + "\r\n")
+
+	for _, d := range dates {
+		row := []string{d}
+		for _, po := range posts {
+			row = append(row, csvQuote(existMap[fmt.Sprintf("%s_%d", d, po.ID)]))
+		}
+		buf.WriteString(strings.Join(row, ",") + "\r\n")
+	}
+	return buf.Bytes(), nil
+}
+
+// BuildScheduleTemplateXLSX 使用标准库生成原生 Excel (.xlsx) 排班模板（含下拉选人列表与说明页）
+func (s *Store) BuildScheduleTemplateXLSX(ctx context.Context, startDate string, days int) ([]byte, error) {
+	if days <= 0 || days > 31 {
+		days = 7
+	}
+	posts, err := s.ListPosts(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	people, err := s.ListPeople(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	dates, existing, err := s.GetScheduleRange(ctx, startDate, days)
+	if err != nil {
+		return nil, err
+	}
+	existMap := make(map[string]string, len(existing))
+	for _, e := range existing {
+		existMap[fmt.Sprintf("%s_%d", e.ScheduleDate, e.PostID)] = e.PersonName
+	}
+
+	var rotaNames []string
+	for _, p := range people {
+		if p.InRota {
+			rotaNames = append(rotaNames, p.Nickname)
+		}
+	}
+	if len(rotaNames) == 0 {
+		for _, p := range people {
+			rotaNames = append(rotaNames, p.Nickname)
+		}
+	}
+
+	// Sheet1: 排班导入表
+	var sh1 bytes.Buffer
+	sh1.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
+	sh1.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
+	sh1.WriteString(`<cols><col min="1" max="1" width="16" customWidth="1"/>`)
+	if len(posts) > 0 {
+		fmt.Fprintf(&sh1, `<col min="2" max="%d" width="18" customWidth="1"/>`, len(posts)+1)
+	}
+	sh1.WriteString(`</cols><sheetData>`)
+
+	// 表头行
+	sh1.WriteString(`<row r="1" ht="24" customHeight="1">`)
+	writeXLSXInlineCell(&sh1, 0, 1, "日期", 1)
+	for cIdx, po := range posts {
+		writeXLSXInlineCell(&sh1, cIdx+1, 1, po.Name, 1)
+	}
+	sh1.WriteString(`</row>`)
+
+	// 日期与当值预填行
+	for rIdx, d := range dates {
+		rowNum := rIdx + 2
+		fmt.Fprintf(&sh1, `<row r="%d" ht="21" customHeight="1">`, rowNum)
+		writeXLSXInlineCell(&sh1, 0, rowNum, d, 2)
+		for cIdx, po := range posts {
+			val := existMap[fmt.Sprintf("%s_%d", d, po.ID)]
+			writeXLSXInlineCell(&sh1, cIdx+1, rowNum, val, 2)
+		}
+		sh1.WriteString(`</row>`)
+	}
+	sh1.WriteString(`</sheetData>`)
+
+	// 若在职名单在 Excel 内联下拉长度允许范围内，自动挂载单元格下拉选择框
+	joinedNames := strings.Join(rotaNames, ",")
+	if len(posts) > 0 && len(rotaNames) > 0 && len([]rune(joinedNames)) <= 200 && !strings.ContainsAny(joinedNames, `"`) {
+		lastCol := xlsxColName(len(posts))
+		lastRow := len(dates) + 30
+		fmt.Fprintf(&sh1, `<dataValidations count="1"><dataValidation type="list" allowBlank="1" showDropDown="0" sqref="B2:%s%d"><formula1>"%s"</formula1></dataValidation></dataValidations>`,
+			lastCol, lastRow, xmlEscapeText(joinedNames))
+	}
+	sh1.WriteString(`</worksheet>`)
+
+	// Sheet2: 填写说明与可用伙伴名单
+	var sh2 bytes.Buffer
+	sh2.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
+	sh2.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
+	sh2.WriteString(`<cols><col min="1" max="1" width="22" customWidth="1"/><col min="2" max="2" width="56" customWidth="1"/></cols><sheetData>`)
+	sh2.WriteString(`<row r="1" ht="24" customHeight="1">`)
+	writeXLSXInlineCell(&sh2, 0, 1, "在职伙伴昵称", 1)
+	writeXLSXInlineCell(&sh2, 1, 1, "导入填写说明", 1)
+	sh2.WriteString(`</row>`)
+
+	tips := []string{
+		"1. 请在「排班导入表」工作表中填写，第一列保持 YYYY-MM-DD 日期格式（可自行向下增加更多日期行）。",
+		"2. 单元格内填写左侧完全一致的伙伴昵称（也可直接在单元格右侧点下拉箭头选择）；留空或填 - 代表暂不排班。",
+		"3. 填好保存后，在系统「导入/粘贴排班表」弹窗中直接选择本 .xlsx 文件即可一键导入，不会乱码。",
+	}
+	maxRows := len(people)
+	if len(tips) > maxRows {
+		maxRows = len(tips)
+	}
+	for i := 0; i < maxRows; i++ {
+		rowNum := i + 2
+		fmt.Fprintf(&sh2, `<row r="%d" ht="20" customHeight="1">`, rowNum)
+		if i < len(people) {
+			writeXLSXInlineCell(&sh2, 0, rowNum, people[i].Nickname, 2)
+		}
+		if i < len(tips) {
+			writeXLSXInlineCell(&sh2, 1, rowNum, tips[i], 2)
+		}
+		sh2.WriteString(`</row>`)
+	}
+	sh2.WriteString(`</sheetData></worksheet>`)
+
+	files := map[string]string{
+		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>`,
+		"_rels/.rels": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+		"xl/workbook.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="排班导入表" sheetId="1" r:id="rId1"/>
+    <sheet name="填写说明与名单" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>`,
+		"xl/_rels/workbook.xml.rels": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`,
+		"xl/styles.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="11"/><color rgb="FF1D1D1F"/><name val="Microsoft YaHei"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF4FF"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFD2D2D7"/></left>
+      <right style="thin"><color rgb="FFD2D2D7"/></right>
+      <top style="thin"><color rgb="FFD2D2D7"/></top>
+      <bottom style="thin"><color rgb="FFD2D2D7"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="3">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="49" fontId="1" fillId="2" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+  </cellXfs>
+</styleSheet>`,
+		"xl/worksheets/sheet1.xml": sh1.String(),
+		"xl/worksheets/sheet2.xml": sh2.String(),
+	}
+
+	orderedKeys := []string{
+		"[Content_Types].xml",
+		"_rels/.rels",
+		"xl/workbook.xml",
+		"xl/_rels/workbook.xml.rels",
+		"xl/styles.xml",
+		"xl/worksheets/sheet1.xml",
+		"xl/worksheets/sheet2.xml",
+	}
+
+	var out bytes.Buffer
+	zw := zip.NewWriter(&out)
+	for _, name := range orderedKeys {
+		fw, zErr := zw.Create(name)
+		if zErr != nil {
+			return nil, zErr
+		}
+		if _, zErr = fw.Write([]byte(files[name])); zErr != nil {
+			return nil, zErr
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func csvQuote(s string) string {
+	if strings.ContainsAny(s, ",\"\r\n") {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+	return s
+}
+
+func xlsxColName(idx int) string {
+	var name []byte
+	for idx >= 0 {
+		name = append([]byte{byte('A' + idx%26)}, name...)
+		idx = idx/26 - 1
+	}
+	return string(name)
+}
+
+func xlsxColIndex(cellRef string) int {
+	col := 0
+	found := false
+	for i := 0; i < len(cellRef); i++ {
+		ch := cellRef[i]
+		if ch >= 'a' && ch <= 'z' {
+			ch -= 'a' - 'A'
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			col = col*26 + int(ch-'A'+1)
+			found = true
+		} else {
+			break
+		}
+	}
+	if !found {
+		return -1
+	}
+	return col - 1
+}
+
+func xmlEscapeText(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+func writeXLSXInlineCell(buf *bytes.Buffer, colIdx, rowNum int, val string, styleIdx int) {
+	ref := fmt.Sprintf("%s%d", xlsxColName(colIdx), rowNum)
+	fmt.Fprintf(buf, `<c r="%s" s="%d" t="inlineStr"><is><t>%s</t></is></c>`, ref, styleIdx, xmlEscapeText(val))
+}
+
+func excelSerialToDate(serial float64, date1904 bool, loc *time.Location) string {
+	days := int(math.Floor(serial + 1e-6))
+	if date1904 {
+		base := time.Date(1904, 1, 1, 0, 0, 0, 0, loc)
+		return base.AddDate(0, 0, days).Format("2006-01-02")
+	}
+	// Excel 1900 日期系统将 1900-02-29 误算为闰日，serial >= 60 时基准为 1899-12-30
+	if days < 60 {
+		base := time.Date(1899, 12, 31, 0, 0, 0, 0, loc)
+		return base.AddDate(0, 0, days).Format("2006-01-02")
+	}
+	base := time.Date(1899, 12, 30, 0, 0, 0, 0, loc)
+	return base.AddDate(0, 0, days).Format("2006-01-02")
+}
+
+// parseXLSXRows 原生解析 .xlsx 第一个工作表的行列文本（过滤中文拼音 <rPh>、补齐稀疏空列、自动转换日期序列号）
+func parseXLSXRows(raw []byte, loc *time.Location) ([][]string, error) {
+	if len(raw) < 4 {
+		return nil, errors.New("文件内容为空或损坏")
+	}
+	if raw[0] == 0xD0 && raw[1] == 0xCF && raw[2] == 0x11 && raw[3] == 0xE0 {
+		return nil, errors.New("检测到旧版 .xls (Excel 97-2003) 二进制格式，请另存为 .xlsx 或下载页面提供的 .xlsx 模板填写")
+	}
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return nil, errors.New("无法解析 Excel (.xlsx) 文件，请确认文件未损坏")
+	}
+
+	zipMap := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		zipMap[strings.TrimPrefix(filepath.ToSlash(f.Name), "/")] = f
+	}
+	readZipEntry := func(name string) ([]byte, error) {
+		zf, ok := zipMap[name]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		rc, oErr := zf.Open()
+		if oErr != nil {
+			return nil, oErr
+		}
+		defer rc.Close()
+		return io.ReadAll(io.LimitReader(rc, 8<<20))
+	}
+
+	// 检查是否启用 1904 日期系统并定位第一张工作表路径
+	date1904 := false
+	sheetPath := "xl/worksheets/sheet1.xml"
+	if wbBytes, rErr := readZipEntry("xl/workbook.xml"); rErr == nil {
+		var wb struct {
+			WorkbookPr struct {
+				Date1904 string `xml:"date1904,attr"`
+			} `xml:"workbookPr"`
+			Sheets []struct {
+				RID string `xml:"http://schemas.openxmlformats.org/officeDocument/2006/relationships id,attr"`
+			} `xml:"sheets>sheet"`
+		}
+		if xml.Unmarshal(wbBytes, &wb) == nil {
+			date1904 = wb.WorkbookPr.Date1904 == "1" || strings.EqualFold(wb.WorkbookPr.Date1904, "true")
+			if len(wb.Sheets) > 0 && wb.Sheets[0].RID != "" {
+				if relBytes, relErr := readZipEntry("xl/_rels/workbook.xml.rels"); relErr == nil {
+					var rels struct {
+						Items []struct {
+							ID     string `xml:"Id,attr"`
+							Target string `xml:"Target,attr"`
+						} `xml:"Relationship"`
+					}
+					if xml.Unmarshal(relBytes, &rels) == nil {
+						for _, it := range rels.Items {
+							if it.ID == wb.Sheets[0].RID && it.Target != "" {
+								t := strings.TrimPrefix(filepath.ToSlash(it.Target), "/")
+								if !strings.HasPrefix(t, "xl/") {
+									t = "xl/" + t
+								}
+								if _, ok := zipMap[t]; ok {
+									sheetPath = t
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if _, ok := zipMap[sheetPath]; !ok {
+		for k := range zipMap {
+			if strings.HasPrefix(k, "xl/worksheets/") && strings.HasSuffix(k, ".xml") {
+				sheetPath = k
+				break
+			}
+		}
+	}
+
+	// 解析 sharedStrings.xml（跳过输入法注音 <rPh> 节点）
+	var sharedStrings []string
+	if ssBytes, rErr := readZipEntry("xl/sharedStrings.xml"); rErr == nil {
+		dec := xml.NewDecoder(bytes.NewReader(ssBytes))
+		inSI, inRPh := false, false
+		var sb strings.Builder
+		for {
+			tok, tErr := dec.Token()
+			if tErr == io.EOF {
+				break
+			}
+			if tErr != nil {
+				break
+			}
+			switch se := tok.(type) {
+			case xml.StartElement:
+				switch se.Name.Local {
+				case "si":
+					inSI = true
+					sb.Reset()
+				case "rPh":
+					inRPh = true
+				case "t":
+					if inSI && !inRPh {
+						var s string
+						_ = dec.DecodeElement(&s, &se)
+						sb.WriteString(s)
+					}
+				}
+			case xml.EndElement:
+				switch se.Name.Local {
+				case "rPh":
+					inRPh = false
+				case "si":
+					inSI = false
+					sharedStrings = append(sharedStrings, sb.String())
+				}
+			}
+		}
+	}
+
+	// 解析工作表行列
+	shBytes, err := readZipEntry(sheetPath)
+	if err != nil {
+		return nil, errors.New("Excel 文件中未找到有效的工作表数据")
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(shBytes))
+	var rows [][]string
+	var curRow []string
+	inCell, inIS, inRPh := false, false, false
+	cellCol := -1
+	cellType := ""
+	var cellVal string
+	var inlineSB strings.Builder
+
+	for {
+		tok, tErr := dec.Token()
+		if tErr == io.EOF {
+			break
+		}
+		if tErr != nil {
+			return nil, fmt.Errorf("解析工作表 XML 失败: %w", tErr)
+		}
+		switch se := tok.(type) {
+		case xml.StartElement:
+			switch se.Name.Local {
+			case "row":
+				curRow = nil
+				cellCol = -1
+			case "c":
+				inCell = true
+				inIS = false
+				cellType = ""
+				cellVal = ""
+				inlineSB.Reset()
+				refIdx := -1
+				for _, attr := range se.Attr {
+					if attr.Name.Local == "r" {
+						refIdx = xlsxColIndex(attr.Value)
+					} else if attr.Name.Local == "t" {
+						cellType = attr.Value
+					}
+				}
+				if refIdx >= 0 {
+					cellCol = refIdx
+				} else {
+					cellCol++
+				}
+			case "v":
+				if inCell {
+					_ = dec.DecodeElement(&cellVal, &se)
+				}
+			case "is":
+				if inCell {
+					inIS = true
+				}
+			case "rPh":
+				if inIS {
+					inRPh = true
+				}
+			case "t":
+				if inIS && !inRPh {
+					var s string
+					_ = dec.DecodeElement(&s, &se)
+					inlineSB.WriteString(s)
+				}
+			}
+		case xml.EndElement:
+			switch se.Name.Local {
+			case "rPh":
+				inRPh = false
+			case "is":
+				inIS = false
+			case "c":
+				inCell = false
+				var text string
+				switch cellType {
+				case "s":
+					if idx, cErr := strconv.Atoi(strings.TrimSpace(cellVal)); cErr == nil && idx >= 0 && idx < len(sharedStrings) {
+						text = sharedStrings[idx]
+					}
+				case "inlineStr":
+					text = inlineSB.String()
+				default:
+					text = strings.TrimSpace(cellVal)
+					if cellCol == 0 {
+						if f, fErr := strconv.ParseFloat(text, 64); fErr == nil && f >= 36526 && f <= 73050 {
+							text = excelSerialToDate(f, date1904, loc)
+						}
+					}
+				}
+				if cellCol >= 0 && cellCol < 256 {
+					for len(curRow) <= cellCol {
+						curRow = append(curRow, "")
+					}
+					curRow[cellCol] = strings.TrimSpace(text)
+				}
+			case "row":
+				rows = append(rows, curRow)
+			}
+		}
+	}
+	return rows, nil
 }
 
 func (s *Store) SaveScheduleEntries(ctx context.Context, entries []ScheduleEntry) (int, error) {
