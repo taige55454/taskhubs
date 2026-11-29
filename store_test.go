@@ -606,3 +606,127 @@ func TestBackupIntegrityAnd30DayRetention(t *testing.T) {
 		t.Fatalf("备份列表返回异常: %+v, err=%v", backups, err)
 	}
 }
+
+// 7. 测试 21 天滑窗防连排、当天临时调岗重平衡、少人兼岗轮换及原生 XLSX/CSV 模板导入闭环
+func TestFairRota21DayWindowAndXLSXRoundTrip(t *testing.T) {
+	s, loc := newTestStore(t)
+	ctx := context.Background()
+	today := time.Date(2026, 11, 29, 9, 0, 0, 0, loc)
+	s.SetClock(func() time.Time { return today })
+
+	for i, name := range []string{"A岗", "B岗", "C岗", "D岗"} {
+		_ = s.SavePost(ctx, 0, name, "#007AFF", i+1, true)
+	}
+	// 甲、乙、丙、丁为老员工，戊为刚加入的新员工（历史 0 次）；丙、丁在 12-06 和 12-07 同时休假用于测试 3 人排 4 岗兼岗轮换
+	for _, p := range []PersonSaveInput{
+		{Nickname: "甲", InRota: true, IsActive: true},
+		{Nickname: "乙", InRota: true, IsActive: true},
+		{Nickname: "丙", InRota: true, RestMonthDays: "2026-12-06,2026-12-07", IsActive: true},
+		{Nickname: "丁", InRota: true, RestMonthDays: "2026-11-29,2026-12-02,2026-12-06,2026-12-07", IsActive: true},
+		{Nickname: "戊", InRota: true, IsActive: true},
+	} {
+		_ = s.SavePerson(ctx, p)
+	}
+
+	posts, _ := s.ListPosts(ctx, true)
+	people, _ := s.ListPeople(ctx, true)
+	var oldStaff []Person
+	var wu Person
+	for _, p := range people {
+		if p.Nickname == "戊" {
+			wu = p
+		} else if p.InRota {
+			oldStaff = append(oldStaff, p)
+		}
+	}
+
+	// 预灌过去 20 天老员工大量历史排班，制造「戊」历史次数远少于老员工的场景
+	var hist []ScheduleEntry
+	for back := 20; back >= 1; back-- {
+		dStr := today.AddDate(0, 0, -back).Format("2006-01-02")
+		for pIdx, po := range posts {
+			pe := oldStaff[(back+pIdx)%len(oldStaff)]
+			hist = append(hist, ScheduleEntry{ScheduleDate: dStr, PostID: po.ID, PersonID: pe.ID})
+		}
+	}
+	if _, err := s.SaveScheduleEntries(ctx, hist); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 生成 7 天草稿：验证新人「戊」不会在同岗连续排多天，且在岗 >= 4 人时每人每天严格最多 1 岗
+	draft, err := s.GenerateFairRotaDraft(ctx, "2026-11-29", 7)
+	if err != nil || len(draft) != 28 {
+		t.Fatalf("7天4岗应生成 28 条草稿，实际 %d, err=%v", len(draft), err)
+	}
+	prevPostPerson := make(map[int64]int64)
+	for _, d := range []string{"2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"} {
+		perLoad := make(map[int64]int)
+		for _, e := range draft {
+			if e.ScheduleDate != d {
+				continue
+			}
+			if prevPostPerson[e.PostID] == e.PersonID {
+				t.Fatalf("日期 %s 岗位 %s 出现同一人(%s)连续两天同岗", d, e.PostName, e.PersonName)
+			}
+			prevPostPerson[e.PostID] = e.PersonID
+			perLoad[e.PersonID]++
+		}
+		for peID, c := range perLoad {
+			if c > 1 {
+				t.Fatalf("日期 %s 在岗人数充足但人员(ID=%d)被排了 %d 岗", d, peID, c)
+			}
+		}
+	}
+
+	// 2) 测试 3 人在岗排 4 岗（12-06、12-07 仅甲、乙、戊在岗）：每天最多 2 岗且连续两天的兼岗人自动轮换
+	shortStaffDraft, err := s.GenerateFairRotaDraft(ctx, "2026-12-06", 2)
+	if err != nil || len(shortStaffDraft) != 8 {
+		t.Fatalf("3人排4岗2天应生成 8 条草稿: %v", err)
+	}
+	doubleDutyPerson := make(map[string]int64)
+	for _, d := range []string{"2026-12-06", "2026-12-07"} {
+		cnt := make(map[int64]int)
+		for _, e := range shortStaffDraft {
+			if e.ScheduleDate == d {
+				cnt[e.PersonID]++
+				if cnt[e.PersonID] == 2 {
+					doubleDutyPerson[d] = e.PersonID
+				}
+				if cnt[e.PersonID] > 2 {
+					t.Fatalf("3人排4岗不应出现单人 3 岗: %+v", shortStaffDraft)
+				}
+			}
+		}
+	}
+	if doubleDutyPerson["2026-12-06"] == 0 || doubleDutyPerson["2026-12-06"] == doubleDutyPerson["2026-12-07"] {
+		t.Fatalf("连续两天少人兼两岗应当自动轮换不同伙伴分担: %+v", doubleDutyPerson)
+	}
+
+	// 3) 模拟当天临时调岗：锁定 11-29 的 D 岗由「戊」临时顶班，重算草稿后 11-30 的 D 岗必须自动换人避开连排
+	rebalanced, err := s.GenerateFairRotaDraftWithLocks(ctx, "2026-11-29", 3, true, []ScheduleEntry{
+		{ScheduleDate: "2026-11-29", PostID: posts[3].ID, PersonID: wu.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rebalanced {
+		if e.ScheduleDate == "2026-11-30" && e.PostID == posts[3].ID && e.PersonID == wu.ID {
+			t.Fatal("11-29 临时调岗让戊顶班 D 岗后，11-30 的 D 岗未自动轮换避开戊")
+		}
+	}
+
+	// 4) 测试原生 .xlsx 与 .csv 模板生成及无乱码回环解析导入
+	_, _ = s.SaveScheduleEntries(ctx, rebalanced)
+	csvBytes, err := s.BuildScheduleTemplateCSV(ctx, "2026-11-29", 3)
+	if err != nil || !strings.HasPrefix(string(csvBytes), "\uFEFF日期,A岗") {
+		t.Fatalf("生成 CSV 模板异常: %v", err)
+	}
+	xlsxBytes, err := s.BuildScheduleTemplateXLSX(ctx, "2026-11-29", 3)
+	if err != nil || len(xlsxBytes) == 0 {
+		t.Fatalf("生成 XLSX 模板失败: %v", err)
+	}
+	savedCnt, preview, err := s.ImportScheduleXLSX(ctx, xlsxBytes, false)
+	if err != nil || savedCnt != 12 || !strings.Contains(preview, "A岗") {
+		t.Fatalf("XLSX 模板回环解析导入失败: saved=%d, err=%v, preview=%s", savedCnt, err, preview)
+	}
+}
